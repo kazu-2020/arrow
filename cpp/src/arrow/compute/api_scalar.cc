@@ -399,6 +399,9 @@ static auto kStrptimeOptionsType = GetFunctionOptionsType<StrptimeOptions>(
     DataMember("format", &StrptimeOptions::format),
     DataMember("unit", &StrptimeOptions::unit),
     DataMember("error_is_null", &StrptimeOptions::error_is_null));
+static auto kParseTimeOptionsType = GetFunctionOptionsType<ParseTimeOptions>(
+    DataMember("unit", &ParseTimeOptions::unit),
+    DataMember("error_is_null", &ParseTimeOptions::error_is_null));
 static auto kStructFieldOptionsType = GetFunctionOptionsType<StructFieldOptions>(
     DataMember("field_ref", &StructFieldOptions::field_ref));
 static auto kTrimOptionsType = GetFunctionOptionsType<TrimOptions>(
@@ -663,6 +666,12 @@ StrptimeOptions::StrptimeOptions(std::string format, TimeUnit::type unit,
 StrptimeOptions::StrptimeOptions() : StrptimeOptions("", TimeUnit::MICRO, false) {}
 constexpr char StrptimeOptions::kTypeName[];
 
+ParseTimeOptions::ParseTimeOptions(TimeUnit::type unit, bool error_is_null)
+    : FunctionOptions(internal::kParseTimeOptionsType),
+      unit(unit),
+      error_is_null(error_is_null) {}
+constexpr char ParseTimeOptions::kTypeName[];
+
 StructFieldOptions::StructFieldOptions(std::vector<int> indices)
     : FunctionOptions(internal::kStructFieldOptionsType), field_ref(std::move(indices)) {}
 StructFieldOptions::StructFieldOptions(std::initializer_list<int> indices)
@@ -725,6 +734,7 @@ void RegisterScalarOptions(FunctionRegistry* registry) {
   DCHECK_OK(registry->AddFunctionOptionsType(kSplitPatternOptionsType));
   DCHECK_OK(registry->AddFunctionOptionsType(kStrftimeOptionsType));
   DCHECK_OK(registry->AddFunctionOptionsType(kStrptimeOptionsType));
+  DCHECK_OK(registry->AddFunctionOptionsType(kParseTimeOptionsType));
   DCHECK_OK(registry->AddFunctionOptionsType(kStructFieldOptionsType));
   DCHECK_OK(registry->AddFunctionOptionsType(kTrimOptionsType));
   DCHECK_OK(registry->AddFunctionOptionsType(kUtf8NormalizeOptionsType));

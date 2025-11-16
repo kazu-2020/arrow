@@ -366,6 +366,18 @@ class ARROW_EXPORT StrftimeOptions : public FunctionOptions {
   std::string locale;
 };
 
+class ARROW_EXPORT ParseTimeOptions : public FunctionOptions {
+ public:
+  explicit ParseTimeOptions(TimeUnit::type unit = TimeUnit::MICRO,
+                            bool error_is_null = false);
+  static constexpr const char kTypeName[] = "ParseTimeOptions";
+
+  /// The desired time resolution (MICRO or NANO)
+  TimeUnit::type unit;
+  /// Return null on parsing errors if true or raise if false
+  bool error_is_null;
+};
+
 class ARROW_EXPORT PadOptions : public FunctionOptions {
  public:
   explicit PadOptions(int64_t width, std::string padding = " ",

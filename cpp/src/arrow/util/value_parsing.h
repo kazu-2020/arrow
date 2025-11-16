@@ -634,6 +634,68 @@ static inline bool ParseSubSeconds(const char* s, size_t length, TimeUnit::type 
 
 }  // namespace detail
 
+// Parse time portion from time string, returning time since midnight
+// Handles formats like "hh", "hh:mm", "hh:mm:ss", "hh:mm:ss.sss..."
+// Returns time since midnight in the specified unit
+static inline bool ParseTimeSinceMidnight(const char* s, size_t length,
+                                          TimeUnit::type unit, int64_t* out) {
+  using seconds_type = std::chrono::duration<TimestampType::c_type>;
+
+  seconds_type seconds_since_midnight;
+  switch (length) {
+    case 2:  // hh
+      if (ARROW_PREDICT_FALSE(!detail::ParseHH(s, &seconds_since_midnight))) {
+        return false;
+      }
+      break;
+    case 5:  // hh:mm
+      if (ARROW_PREDICT_FALSE(!detail::ParseHH_MM(s, &seconds_since_midnight))) {
+        return false;
+      }
+      break;
+    case 8:   // hh:mm:ss
+    case 10:  // hh:mm:ss.s
+    case 11:  // hh:mm:ss.ss
+    case 12:  // hh:mm:ss.sss
+    case 13:  // hh:mm:ss.ssss
+    case 14:  // hh:mm:ss.sssss
+    case 15:  // hh:mm:ss.ssssss
+    case 16:  // hh:mm:ss.sssssss
+    case 17:  // hh:mm:ss.ssssssss
+    case 18:  // hh:mm:ss.sssssssss
+      if (ARROW_PREDICT_FALSE(!detail::ParseHH_MM_SS(s, &seconds_since_midnight))) {
+        return false;
+      }
+      break;
+    default:
+      return false;
+  }
+
+  auto count = seconds_since_midnight.count();
+
+  if (length <= 8) {
+    return util::CastSecondsToUnit(unit, count, out);
+  }
+
+  if (ARROW_PREDICT_FALSE(s[8] != '.')) {
+    return false;
+  }
+
+  uint32_t subseconds = 0;
+  if (ARROW_PREDICT_FALSE(
+          !detail::ParseSubSeconds(s + 9, length - 9, unit, &subseconds))) {
+    return false;
+  }
+
+  if (ARROW_PREDICT_FALSE(!util::CastSecondsToUnit(unit, count, out))) {
+    return false;
+  }
+  if (ARROW_PREDICT_FALSE(::arrow::internal::AddWithOverflow(*out, subseconds, out))) {
+    return false;
+  }
+  return true;
+}
+
 template <typename Duration>
 static inline bool ParseYYYY_MM_DD(const char* s, Duration* since_epoch) {
   uint16_t year = 0;
@@ -738,62 +800,33 @@ static inline bool ParseTimestampISO8601(const char* s, size_t length,
     if (out_zone_offset_present) *out_zone_offset_present = true;
   }
 
-  seconds_type seconds_since_midnight;
-  switch (length) {
-    case 13:  // YYYY-MM-DD[ T]hh
-      if (ARROW_PREDICT_FALSE(!detail::ParseHH(s + 11, &seconds_since_midnight))) {
-        return false;
-      }
-      break;
-    case 16:  // YYYY-MM-DD[ T]hh:mm
-      if (ARROW_PREDICT_FALSE(!detail::ParseHH_MM(s + 11, &seconds_since_midnight))) {
-        return false;
-      }
-      break;
-    case 19:  // YYYY-MM-DD[ T]hh:mm:ss
-    case 21:  // YYYY-MM-DD[ T]hh:mm:ss.s
-    case 22:  // YYYY-MM-DD[ T]hh:mm:ss.ss
-    case 23:  // YYYY-MM-DD[ T]hh:mm:ss.sss
-    case 24:  // YYYY-MM-DD[ T]hh:mm:ss.ssss
-    case 25:  // YYYY-MM-DD[ T]hh:mm:ss.sssss
-    case 26:  // YYYY-MM-DD[ T]hh:mm:ss.ssssss
-    case 27:  // YYYY-MM-DD[ T]hh:mm:ss.sssssss
-    case 28:  // YYYY-MM-DD[ T]hh:mm:ss.ssssssss
-    case 29:  // YYYY-MM-DD[ T]hh:mm:ss.sssssssss
-      if (ARROW_PREDICT_FALSE(!detail::ParseHH_MM_SS(s + 11, &seconds_since_midnight))) {
-        return false;
-      }
-      break;
-    default:
-      return false;
-  }
-
-  // Switch to plain integers to take advantage of the overflow arithmetic ops
-  auto count = (seconds_since_midnight + zone_offset).count();
-
-  if (ARROW_PREDICT_FALSE(::arrow::internal::AddWithOverflow(
-          count, seconds_since_epoch.count(), &count))) {
-    return false;
-  }
-
-  if (length <= 19) {
-    return util::CastSecondsToUnit(unit, count, out);
-  }
-
-  if (ARROW_PREDICT_FALSE(s[19] != '.')) {
-    return false;
-  }
-
-  uint32_t subseconds = 0;
+  // Parse time portion since midnight
+  int64_t time_since_midnight;
   if (ARROW_PREDICT_FALSE(
-          !detail::ParseSubSeconds(s + 20, length - 20, unit, &subseconds))) {
+          !ParseTimeSinceMidnight(s + 11, length - 11, unit, &time_since_midnight))) {
     return false;
   }
 
-  if (ARROW_PREDICT_FALSE(!util::CastSecondsToUnit(unit, count, out))) {
+  // Apply zone offset to time portion
+  int64_t zone_offset_in_unit;
+  if (ARROW_PREDICT_FALSE(
+          !util::CastSecondsToUnit(unit, zone_offset.count(), &zone_offset_in_unit))) {
     return false;
   }
-  if (ARROW_PREDICT_FALSE(::arrow::internal::AddWithOverflow(*out, subseconds, out))) {
+
+  // Combine date + time + zone offset
+  int64_t date_in_unit;
+  if (ARROW_PREDICT_FALSE(
+          !util::CastSecondsToUnit(unit, seconds_since_epoch.count(), &date_in_unit))) {
+    return false;
+  }
+
+  if (ARROW_PREDICT_FALSE(
+          ::arrow::internal::AddWithOverflow(date_in_unit, time_since_midnight, out))) {
+    return false;
+  }
+  if (ARROW_PREDICT_FALSE(
+          ::arrow::internal::AddWithOverflow(*out, zone_offset_in_unit, out))) {
     return false;
   }
   return true;
