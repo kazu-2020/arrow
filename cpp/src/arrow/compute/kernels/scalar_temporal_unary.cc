@@ -35,6 +35,7 @@ namespace arrow {
 
 using internal::checked_cast;
 using internal::checked_pointer_cast;
+using internal::ParseTimeSinceMidnight;
 
 namespace compute::internal {
 
@@ -74,6 +75,7 @@ using DayOfWeekState = OptionsWrapper<DayOfWeekOptions>;
 using WeekState = OptionsWrapper<WeekOptions>;
 using StrftimeState = OptionsWrapper<StrftimeOptions>;
 using StrptimeState = OptionsWrapper<StrptimeOptions>;
+using ParseTimeState = OptionsWrapper<ParseTimeOptions>;
 using AssumeTimezoneState = OptionsWrapper<AssumeTimezoneOptions>;
 using RoundTemporalState = OptionsWrapper<RoundTemporalOptions>;
 
@@ -1337,6 +1339,123 @@ Result<TypeHolder> ResolveStrptimeOutput(KernelContext* ctx,
 }
 
 // ----------------------------------------------------------------------
+// Parse time strings to time64
+// Accepts formats:
+//   - "HH:MM:SS[.ffffff]" (time-only)
+//   - "YYYY-MM-DD HH:MM:SS[.ffffff]" (datetime with space separator)
+//   - "YYYY-MM-DDThh:mm:ss[.ffffff]" (datetime with T separator)
+//   - "YYYY-MM-DD" (date-only, returns midnight)
+// Extracts time since midnight and converts to time64
+
+template <typename Duration, typename InType>
+struct ParseTimeToTime64 {
+  const ParseTimeOptions& options;
+
+  explicit ParseTimeToTime64(const ParseTimeOptions& options) : options(options) {}
+
+  static Result<ParseTimeToTime64> Make(KernelContext* ctx, const DataType& type) {
+    const ParseTimeOptions& options = ParseTimeState::Get(ctx);
+    return ParseTimeToTime64{options};
+  }
+
+  // Parse time string - automatically detects datetime or time-only format
+  // Returns time in microseconds or nanoseconds since midnight
+  bool ParseTime(const char* s, size_t length, int64_t* out) const {
+    // Check if string starts with YYYY-MM-DD format
+    if (length >= 10 && s[4] == '-' && s[7] == '-') {
+      // YYYY-MM-DD format detected, extract time portion after date and separator
+      if (length > 10 && (s[10] == ' ' || s[10] == 'T')) {
+        // Parse time portion from position 11 onwards (after "YYYY-MM-DD " or
+        // "YYYY-MM-DDT")
+        return ParseTimeSinceMidnight(s + 11, length - 11, options.unit, out);
+      } else if (length == 10) {
+        // Date only, return midnight (00:00:00)
+        *out = 0;
+        return true;
+      } else {
+        return false;  // Invalid format
+      }
+    } else {
+      // Time-only format (HH:MM:SS[.ffffff])
+      return ParseTimeSinceMidnight(s, length, options.unit, out);
+    }
+  }
+
+  static Status Exec(KernelContext* ctx, const ExecSpan& batch, ExecResult* out) {
+    const ArraySpan& in = batch[0].array;
+    ARROW_ASSIGN_OR_RAISE(auto self, Make(ctx, *in.type));
+
+    ArraySpan* out_span = out->array_span_mutable();
+    int64_t* out_data = out_span->GetValues<int64_t>(1);
+
+    if (self.options.error_is_null) {
+      // Set all values to non-null initially
+      bit_util::SetBitmap(out_span->buffers[0].data, out_span->offset, out_span->length);
+
+      int64_t null_count = 0;
+      arrow::internal::BitmapWriter out_writer(out_span->buffers[0].data,
+                                               out_span->offset, out_span->length);
+      auto visit_null = [&]() {
+        *out_data++ = 0;
+        out_writer.Clear();
+        out_writer.Next();
+        null_count++;
+      };
+      auto visit_value = [&](std::string_view s) {
+        int64_t result;
+        if (self.ParseTime(s.data(), s.size(), &result)) {
+          *out_data++ = result;
+        } else {
+          *out_data++ = 0;
+          out_writer.Clear();
+          null_count++;
+        }
+        out_writer.Next();
+      };
+      VisitArraySpanInline<InType>(in, visit_value, visit_null);
+      out_writer.Finish();
+      out_span->null_count = null_count;
+    } else {
+      if (in.buffers[0].data != nullptr) {
+        ::arrow::internal::CopyBitmap(in.buffers[0].data, in.offset, in.length,
+                                      out_span->buffers[0].data, out_span->offset);
+      } else {
+        bit_util::SetBitmap(out_span->buffers[0].data, out_span->offset,
+                            out_span->length);
+      }
+      auto visit_null = [&]() {
+        *out_data++ = 0;
+        return Status::OK();
+      };
+      auto visit_value = [&](std::string_view s) {
+        int64_t result;
+        if (self.ParseTime(s.data(), s.size(), &result)) {
+          *out_data++ = result;
+          return Status::OK();
+        } else {
+          return Status::Invalid("Failed to parse time string: '", s,
+                                 "' (expected format: 'HH:MM:SS[.ffffff]', "
+                                 "'YYYY-MM-DD HH:MM:SS[.ffffff]', "
+                                 "'YYYY-MM-DDThh:mm:ss[.ffffff]', or 'YYYY-MM-DD')");
+        }
+      };
+      RETURN_NOT_OK(VisitArraySpanInline<InType>(in, visit_value, visit_null));
+    }
+    return Status::OK();
+  }
+};
+
+Result<TypeHolder> ResolveParseTimeOutput(KernelContext* ctx,
+                                          const std::vector<TypeHolder>&) {
+  if (!ctx->state()) {
+    return Status::Invalid(
+        "parse_time_to_time64 does not provide default ParseTimeOptions");
+  }
+  const ParseTimeOptions& options = ParseTimeState::Get(ctx);
+  return time64(options.unit);
+}
+
+// ----------------------------------------------------------------------
 // Convert timestamps from local timestamp without a timezone to timestamps with a
 // timezone, interpreting the local timestamp as being in the specified timezone
 
@@ -1533,11 +1652,11 @@ struct ISOCalendar {
 // ----------------------------------------------------------------------
 // Registration helpers
 
-template <template <typename...> class Op,
-          template <template <typename...> class OpExec, typename Duration,
-                    typename InType, typename OutType, typename... Args>
-          class ExecTemplate,
-          typename OutType>
+template <
+    template <typename...> class Op,
+    template <template <typename...> class OpExec, typename Duration, typename InType,
+              typename OutType, typename... Args> class ExecTemplate,
+    typename OutType>
 struct UnaryTemporalFactory {
   OutputType out_type;
   KernelInit init;
@@ -1788,6 +1907,20 @@ const FunctionDoc strptime_doc(
      "in StrptimeOptions. Null inputs emit null. If a non-null string\n"
      "fails parsing, an error is returned by default."),
     {"strings"}, "StrptimeOptions", /*options_required=*/true);
+const FunctionDoc parse_time_to_time64_doc(
+    "Parse time strings to time64",
+    ("For each string in `strings`, parse it as a time value and convert to time64.\n"
+     "Accepted formats:\n"
+     "  - 'HH:MM:SS[.ffffff]' (time-only)\n"
+     "  - 'YYYY-MM-DD HH:MM:SS[.ffffff]' (datetime with space separator)\n"
+     "  - 'YYYY-MM-DDThh:mm:ss[.ffffff]' (datetime with T separator)\n"
+     "  - 'YYYY-MM-DD' (date-only, returns midnight)\n"
+     "The function extracts the time portion (time since midnight) and converts it\n"
+     "to time64 (microseconds or nanoseconds since midnight).\n"
+     "Time resolution and error handling can be customized via ParseTimeOptions.\n"
+     "Null inputs emit null. If a non-null string fails parsing, an error is\n"
+     "returned by default unless `error_is_null` is set to true."),
+    {"strings"}, "ParseTimeOptions", /*options_required=*/true);
 const FunctionDoc assume_timezone_doc{
     "Convert naive timestamp to timezone-aware timestamp",
     ("Input timestamps are assumed to be relative to the timezone given in the\n"
@@ -1990,6 +2123,13 @@ void RegisterScalarTemporalUnary(FunctionRegistry* registry) {
       "strptime", OutputType::Resolver(ResolveStrptimeOutput), strptime_doc, nullptr,
       StrptimeState::Init, NullHandling::COMPUTED_PREALLOCATE);
   DCHECK_OK(registry->AddFunction(std::move(strptime)));
+
+  auto parse_time_to_time64 =
+      SimpleUnaryTemporalFactory<ParseTimeToTime64>::Make<WithStringTypes>(
+          "parse_time_to_time64", OutputType::Resolver(ResolveParseTimeOutput),
+          parse_time_to_time64_doc, nullptr, ParseTimeState::Init,
+          NullHandling::COMPUTED_PREALLOCATE);
+  DCHECK_OK(registry->AddFunction(std::move(parse_time_to_time64)));
 
   auto assume_timezone =
       UnaryTemporalFactory<AssumeTimezone, AssumeTimezoneExtractor, TimestampType>::Make<

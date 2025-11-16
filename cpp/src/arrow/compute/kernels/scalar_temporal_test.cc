@@ -3774,5 +3774,58 @@ TEST_F(ScalarTemporalTest, DurationUnaryArithmetics) {
                    ArrayFromJSON(duration(TimeUnit::SECOND), "[2, 1, null, 3, 0]"));
   CheckScalarUnary("sign", arr, ArrayFromJSON(int8(), "[1, -1, null, 1, 0]"));
 }
+
+TEST_F(ScalarTemporalTest, ParseTimeToTime64) {
+  // Test various time string formats
+  const char* sqlite_times_us = R"([
+    "2000-01-01 12:34:56.789012",
+    "2000-01-01 00:00:00.000000",
+    "2000-01-01 23:59:59.999999",
+    "2000-01-01 09:15:30.123456",
+    null
+  ])";
+  const char* expected_time64_us = "[45296789012, 0, 86399999999, 33330123456, null]";
+
+  const char* sqlite_times_s = R"([
+    "2000-01-01 12:34:56",
+    "2000-01-01 00:00:00",
+    "2000-01-01 23:59:59",
+    "2000-01-01 09:15:30",
+    null
+  ])";
+  const char* expected_time64_s = "[45296000000, 0, 86399000000, 33330000000, null]";
+
+  // Test with microsecond precision (default)
+  auto options_us = ParseTimeOptions(TimeUnit::MICRO);
+  CheckScalarUnary("parse_time_to_time64", utf8(), sqlite_times_us,
+                   time64(TimeUnit::MICRO), expected_time64_us, &options_us);
+
+  // Test with second precision (no fractional part)
+  CheckScalarUnary("parse_time_to_time64", utf8(), sqlite_times_s,
+                   time64(TimeUnit::MICRO), expected_time64_s, &options_us);
+
+  // Test with nanosecond precision
+  const char* sqlite_times_ns = R"([
+    "2000-01-01 12:34:56.789012345",
+    "2000-01-01 00:00:00.000000000",
+    null
+  ])";
+  const char* expected_time64_ns = "[45296789012345, 0, null]";
+  auto options_ns = ParseTimeOptions(TimeUnit::NANO);
+  CheckScalarUnary("parse_time_to_time64", utf8(), sqlite_times_ns,
+                   time64(TimeUnit::NANO), expected_time64_ns, &options_ns);
+
+  // Test error_is_null option
+  const char* invalid_times = R"([
+    "2000-01-01 12:34:56",
+    "invalid",
+    "2000-01-01 25:00:00",
+    null
+  ])";
+  const char* expected_with_nulls = "[45296000000, null, null, null]";
+  auto options_null = ParseTimeOptions(TimeUnit::MICRO, true);
+  CheckScalarUnary("parse_time_to_time64", utf8(), invalid_times, time64(TimeUnit::MICRO),
+                   expected_with_nulls, &options_null);
+}
 }  // namespace compute
 }  // namespace arrow
